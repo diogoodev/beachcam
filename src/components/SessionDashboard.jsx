@@ -1,48 +1,71 @@
-import React from 'react';
-import { SetupScreen } from './SetupScreen';
-import { RotationScreen } from './RotationScreen';
+import React from "react";
+import { SetupScreen } from "./SetupScreen";
+import { RotationScreen } from "./RotationScreen";
 
 /**
- * SessionDashboard — renders the non-game views for the Sessão tab.
- * App.jsx handles routing to GameScreen when h.screen === 'game'.
- * This component only needs to decide between SetupScreen and RotationScreen.
+ * SessionDashboard — routes between SetupScreen (no live match) and
+ * RotationScreen (active match with 2 full duos on court).
  */
 export function SessionDashboard(props) {
-  const { teamA, teamB } = props;
-
-  // A match is "active" (has teams on court) — show rotation status
-  const isMatchActive = Array.isArray(teamA) && teamA.length > 0
-                     && Array.isArray(teamB) && teamB.length > 0;
-
   const {
-    players, addPlayer, removePlayer,
-    setTeamA, setTeamB, bench, setBench, startGame,
-    setsA, setsB, sortedBench, gamesPlayed, rankingRows,
-    setScreen, reorderBench, endSession,
-    removePlayerFromBench, promotePlayersToNext, addPlayerMidGame,
+    isMatchLive,
+    courtId,
+    players,
+    sessionPlayers,
+    excludedFromSession,
+    excludePlayerFromSession,
+    restoreAllSessionPlayers,
+    addPlayer,
+    teamA,
+    teamB,
+    bench,
+    startGame,
+    setsA,
+    setsB,
+    sortedBench,
+    gamesPlayed,
+    rankingRows,
+    setScreen,
+    reorderBench,
+    endSession,
+    removePlayerFromBench,
+    promotePlayersToNext,
+    addPlayerMidGame,
   } = props;
 
-  if (isMatchActive) {
+  if (isMatchLive) {
     return (
       <RotationScreen
-        teamA={teamA} teamB={teamB} setsA={setsA} setsB={setsB}
-        bench={bench} sortedBench={sortedBench}
-        gamesPlayed={gamesPlayed} rankingRows={rankingRows}
-        setScreen={setScreen} reorderBench={reorderBench} endSession={endSession}
+        teamA={teamA}
+        teamB={teamB}
+        setsA={setsA}
+        setsB={setsB}
+        bench={bench}
+        sortedBench={sortedBench}
+        gamesPlayed={gamesPlayed}
+        rankingRows={rankingRows}
+        setScreen={setScreen}
+        reorderBench={reorderBench}
+        endSession={endSession}
         removePlayerFromBench={removePlayerFromBench}
         promotePlayersToNext={promotePlayersToNext}
         addPlayerMidGame={addPlayerMidGame}
         players={players}
-        isMatchActive={isMatchActive}
+        isMatchActive={isMatchLive}
       />
     );
   }
 
   return (
     <SetupScreen
-      players={players} addPlayer={addPlayer} removePlayer={removePlayer}
-      teamA={teamA} setTeamA={setTeamA} teamB={teamB} setTeamB={setTeamB}
-      bench={bench} setBench={setBench} startGame={startGame}
+      courtId={courtId}
+      players={players}
+      sessionPlayers={sessionPlayers}
+      excludedFromSession={excludedFromSession}
+      excludePlayerFromSession={excludePlayerFromSession}
+      restoreAllSessionPlayers={restoreAllSessionPlayers}
+      addPlayer={addPlayer}
+      startGame={startGame}
       rankingRows={rankingRows}
     />
   );

@@ -1,212 +1,557 @@
-import { useEffect, useCallback, useRef } from "react";
+import { useEffect, useCallback, useRef, useMemo } from "react";
 import { flushSync } from "react-dom";
-import { liveMatchService } from "../services/supabase";
 import { useMatchScoring } from "./useMatchScoring";
 import { useRotation } from "./useRotation";
 import { useSupabaseSync } from "./useSupabaseSync";
+import { useRemoteControl } from "./useRemoteControl";
+import { useWakeLock } from "./useWakeLock";
+import { useLocalState } from "./useLocalState";
+import { announceScore, playBeep } from "../utils/audioFeedback";
+import { COURT_IDS } from "../utils/constants";
 
 /**
- * useBeachCam — thin orchestrator that composes the 3 sub-hooks
- * and returns the same public API as the original monolithic hook.
+ * Generates a 1-second silent PCM WAV data URI (8kHz 8-bit mono) so MediaSession
+ * stays active for Bluetooth headphone controls without spinning CPU in a micro-loop.
+ */
+function createSilentWavUrl() {
+  try {
+    const sampleRate = 8000;
+    const numSamples = sampleRate;
+    const buffer = new ArrayBuffer(44 + numSamples);
+    const view = new DataView(buffer);
+    const writeStr = (off, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + numSamples, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    writeStr(36, "data");
+    view.setUint32(40, numSamples, true);
+    new Uint8Array(buffer, 44).fill(128);
+    const blob = new Blob([buffer], { type: "audio/wav" });
+    return URL.createObjectURL(blob);
+  } catch {
+    return "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+  }
+}
+
+function getInitialCourtId() {
+  if (typeof window !== "undefined") {
+    const param = Number(new URLSearchParams(window.location.search).get("quadra"));
+    if (COURT_IDS.includes(param)) return param;
+  }
+  return 1;
+}
+
+/**
+ * useBeachCam — central orchestrator composing sync, scoring, rotation,
+ * persistent remote control, headphone mode, audio feedback, and screen wake lock.
  */
 export function useBeachCam() {
-  // Ref-based sync callback — lets sub-hooks call sync without circular deps
+  const [courtId, setCourtId] = useLocalState("bc_courtId", getInitialCourtId());
+  const [remoteEnabled, setRemoteEnabled] = useLocalState("bc_remoteEnabled", false);
+  const [headphoneMode, setHeadphoneMode] = useLocalState("bc_headphoneMode", false);
+  const [headphonePrimary, setHeadphonePrimary] = useLocalState("bc_headphonePrimary", null);
+  const [voiceEnabled, setVoiceEnabled] = useLocalState("bc_voiceEnabled", false);
+
   const onSyncRef = useRef(null);
+  const onMatchWonRef = useRef(null);
   const onUnsaveRef = useRef(null);
-  const savingRef = useRef(false);
+  const onAudioEventRef = useRef(null);
+  const onRemoteUpdateRef = useRef(null);
 
-  // ── Sub-hooks ──
-  const sync = useSupabaseSync();
-  const scoring = useMatchScoring(onSyncRef, onUnsaveRef);
-  const rotation = useRotation(
-    onSyncRef,
-    () => scoring.resetMatch(false), // resetScoringFn (no sync — orchestrator handles it)
-    sync.players,
-    scoring.bestOf
-  );
+  const sync = useSupabaseSync(courtId, onRemoteUpdateRef);
+  const scoring = useMatchScoring(onSyncRef, onMatchWonRef, onUnsaveRef, onAudioEventRef);
 
-  // ── Wire the sync callback ──
-  // This builds the full state and calls syncState on the sync hook
+  const {
+    resetMatch: scoringResetMatch,
+    addPoint: scoringAddPoint,
+    undoLastPoint: scoringUndoLastPoint,
+    _setters: scoringSetters,
+  } = scoring;
+
+  const {
+    syncState,
+    saveMatch,
+    unsaveMatch,
+    addPlayerToList,
+    setActiveLiveMatch,
+    players: syncPlayers,
+    clientId: syncClientId,
+    localTimestampRef: syncLocalTimestampRef,
+    activeLiveMatch: syncActiveLiveMatch,
+  } = sync;
+
+  const resetScoringFn = useCallback(() => {
+    scoringResetMatch(false);
+  }, [scoringResetMatch]);
+
+  const rotation = useRotation(onSyncRef, resetScoringFn, scoring.bestOf, scoring.matchMode);
+  const {
+    startGame: rotationStartGame,
+    doRotation: rotationDoRotation,
+    playRevanche: rotationPlayRevanche,
+    includePlayerInSession,
+    _setters: rotationSetters,
+  } = rotation;
+
+  // Players visible in Setup (global players minus locally excluded ones for today's session)
+  const sessionPlayers = useMemo(() => {
+    const excludedSet = new Set((rotation.excludedFromSession || []).map(p => p.toUpperCase()));
+    return syncPlayers.filter(p => !excludedSet.has(p.toUpperCase()));
+  }, [syncPlayers, rotation.excludedFromSession]);
+
+  const isMatchLive =
+    Array.isArray(rotation.teamA) &&
+    rotation.teamA.length === 2 &&
+    Array.isArray(rotation.teamB) &&
+    rotation.teamB.length === 2;
+
+  const wakeLockActive = useWakeLock(isMatchLive && rotation.screen === "game");
+
+  // ── Wire sync callback ──
   useEffect(() => {
     onSyncRef.current = (overrides = {}) => {
+      const tA = overrides.teamA ?? rotation.teamA;
+      const tB = overrides.teamB ?? rotation.teamB;
+      const hasLiveTeams = Array.isArray(tA) && tA.length === 2 && Array.isArray(tB) && tB.length === 2;
+
       const st = {
-        screen: (rotation.teamA && rotation.teamA.length > 0) ? "game" : "session",
-        teamA: rotation.teamA, teamB: rotation.teamB, bench: rotation.bench,
-        pointIdxA: scoring.pointIdxA, pointIdxB: scoring.pointIdxB,
-        setsA: scoring.setsA, setsB: scoring.setsB,
-        matchWinner: scoring.matchWinner, bestOf: scoring.bestOf,
-        gamesPlayed: rotation.gamesPlayed, benchSince: rotation.benchSince,
-        ...overrides
+        screen: hasLiveTeams ? "game" : "session",
+        teamA: rotation.teamA,
+        teamB: rotation.teamB,
+        bench: rotation.bench,
+        pointIdxA: scoring.pointIdxA,
+        pointIdxB: scoring.pointIdxB,
+        isTiebreak: scoring.isTiebreak,
+        tiebreakA: scoring.tiebreakA,
+        tiebreakB: scoring.tiebreakB,
+        setsA: scoring.setsA,
+        setsB: scoring.setsB,
+        matchWinner: scoring.matchWinner,
+        matchSetHistory: scoring.matchSetHistory,
+        lastClientMatchId: scoring.lastClientMatchId,
+        bestOf: scoring.bestOf,
+        matchMode: scoring.matchMode,
+        gamesPlayed: rotation.gamesPlayed,
+        benchSince: rotation.benchSince,
+        ...overrides,
       };
-      sync.syncState(st);
+      syncState(st);
     };
-  }, [rotation.teamA, rotation.teamB, rotation.bench, scoring.pointIdxA, scoring.pointIdxB, scoring.setsA, scoring.setsB, scoring.matchWinner, scoring.bestOf, rotation.gamesPlayed, rotation.benchSince, sync.syncState]);
+  }, [
+    rotation.teamA, rotation.teamB, rotation.bench, rotation.gamesPlayed, rotation.benchSince,
+    scoring.pointIdxA, scoring.pointIdxB, scoring.isTiebreak, scoring.tiebreakA, scoring.tiebreakB,
+    scoring.setsA, scoring.setsB, scoring.matchWinner, scoring.matchSetHistory,
+    scoring.lastClientMatchId, scoring.bestOf, scoring.matchMode,
+    syncState,
+  ]);
 
-  // Keep the unsave ref pointing to the latest unsaveMatch function
+  // ── Imperative match-win save (runs ONLY on the device that scored the winning point) ──
   useEffect(() => {
-    onUnsaveRef.current = sync.unsaveMatch;
-  }, [sync.unsaveMatch]);
+    onMatchWonRef.current = ({ winner, setsA, setsB, clientMatchId }) => {
+      if (rotation.teamA.length < 2 || rotation.teamB.length < 2) return;
+      saveMatch(winner, rotation.teamA, rotation.teamB, setsA, setsB, clientMatchId).then(res => {
+        if (res?.id) {
+          scoringSetters.setLastSavedMatchId(res.id);
+        }
+      });
+    };
+  }, [rotation.teamA, rotation.teamB, saveMatch, scoringSetters]);
 
-  // ── Handle remote updates ──
-  // A-3: Use flushSync to apply all remote state atomically — prevents flicker when
-  // a full remote state arrives with 10+ fields (would otherwise cause N re-renders).
+  // ── Wire unsave callback ──
+  useEffect(() => {
+    onUnsaveRef.current = (matchId, clientMatchId) => {
+      const expectedPlayers = [...rotation.teamA, ...rotation.teamB];
+      unsaveMatch(matchId, expectedPlayers, clientMatchId);
+    };
+  }, [rotation.teamA, rotation.teamB, unsaveMatch]);
+
+  // ── Wire voice/beep audio feedback ──
+  useEffect(() => {
+    onAudioEventRef.current = (evt) => {
+      if (!voiceEnabled && !headphoneMode) return;
+      if (evt.eventType === "undo") {
+        playBeep("undo");
+        return;
+      }
+      if (voiceEnabled) {
+        announceScore({
+          ...evt,
+          teamA: rotation.teamA,
+          teamB: rotation.teamB,
+        });
+      } else if (headphoneMode) {
+        if (evt.eventType === "match") playBeep("match");
+        else if (evt.eventType === "set" || evt.eventType === "tiebreak_start") playBeep("set");
+        else playBeep(evt.winner === "A" ? "pointA" : "pointB");
+      }
+    };
+  }, [voiceEnabled, headphoneMode, rotation.teamA, rotation.teamB]);
+
+  // ── Handle remote Supabase updates ──
   const applyRemoteState = useCallback((st) => {
     flushSync(() => {
-      if (st.screen) rotation._setters.setScreen(st.screen);
-      if (st.teamA !== undefined) rotation._setters.setTeamA(st.teamA);
-      if (st.teamB !== undefined) rotation._setters.setTeamB(st.teamB);
-      if (st.bench !== undefined) rotation._setters.setBench(st.bench);
-      if (st.pointIdxA !== undefined) scoring._setters.setPointIdxA(st.pointIdxA);
-      if (st.pointIdxB !== undefined) scoring._setters.setPointIdxB(st.pointIdxB);
-      if (st.setsA !== undefined) scoring._setters.setSetsA(st.setsA);
-      if (st.setsB !== undefined) scoring._setters.setSetsB(st.setsB);
-      if (st.bestOf !== undefined) scoring._setters.setBestOf(st.bestOf);
-      if (st.matchWinner !== undefined) scoring._setters.setMatchWinner(st.matchWinner);
-      if (st.gamesPlayed) rotation._setters.setGamesPlayed(st.gamesPlayed);
-      if (st.benchSince) rotation._setters.setBenchSince(st.benchSince);
+      if (st.screen) rotationSetters.setScreen(st.screen);
+      if (st.teamA !== undefined) rotationSetters.setTeamA(st.teamA);
+      if (st.teamB !== undefined) rotationSetters.setTeamB(st.teamB);
+      if (st.bench !== undefined) rotationSetters.setBench(st.bench);
+      if (st.pointIdxA !== undefined) scoringSetters.setPointIdxA(st.pointIdxA);
+      if (st.pointIdxB !== undefined) scoringSetters.setPointIdxB(st.pointIdxB);
+      if (st.isTiebreak !== undefined) scoringSetters.setIsTiebreak(Boolean(st.isTiebreak));
+      if (st.tiebreakA !== undefined) scoringSetters.setTiebreakA(st.tiebreakA);
+      if (st.tiebreakB !== undefined) scoringSetters.setTiebreakB(st.tiebreakB);
+      if (st.setsA !== undefined) scoringSetters.setSetsA(st.setsA);
+      if (st.setsB !== undefined) scoringSetters.setSetsB(st.setsB);
+      if (st.bestOf !== undefined) scoringSetters.setBestOf(st.bestOf);
+      if (st.matchMode !== undefined) scoringSetters.setMatchMode(st.matchMode);
+      if (st.matchWinner !== undefined) {
+        scoringSetters.setMatchWinner(st.matchWinner);
+        scoringSetters.setMatchSaved(Boolean(st.matchWinner));
+      }
+      if (st.matchSetHistory !== undefined) scoringSetters.setMatchSetHistory(st.matchSetHistory);
+      if (st.lastClientMatchId !== undefined) scoringSetters.setLastClientMatchId(st.lastClientMatchId);
+      if (st.gamesPlayed) rotationSetters.setGamesPlayed(st.gamesPlayed);
+      if (st.benchSince) rotationSetters.setBenchSince(st.benchSince);
     });
-  }, [rotation._setters, scoring._setters]);
+  }, [rotationSetters, scoringSetters]);
 
   const handleRemoteUpdate = useCallback((st) => {
     if (!st) return;
-    sync.setActiveLiveMatch(st);
 
-    if (st.updated_at && sync.localTimestamp > 0) {
-      const remoteTime = new Date(st.updated_at).getTime();
-      if (sync.localTimestamp > remoteTime) {
-        onSyncRef.current?.();
-        return;
-      }
+    if (st.clientId && st.clientId === syncClientId) {
+      return;
     }
 
-    // CM-4: apply remote state regardless of active screen so scoreboard stays in sync
-    // when the user is browsing Ranking or Session tabs.
-    applyRemoteState(st);
-  }, [applyRemoteState, sync.localTimestamp, rotation.screen, sync.setActiveLiveMatch]);
+    setActiveLiveMatch(st);
 
-  // Keep the ref always pointing to the latest handleRemoteUpdate
+    const remoteTime = typeof st.localTimestamp === "number"
+      ? st.localTimestamp
+      : st.updated_at
+        ? new Date(st.updated_at).getTime()
+        : 0;
+
+    if (remoteTime > 0 && syncLocalTimestampRef.current > remoteTime) {
+      onSyncRef.current?.();
+      return;
+    }
+
+    applyRemoteState(st);
+  }, [applyRemoteState, syncClientId, syncLocalTimestampRef, setActiveLiveMatch]);
+
   useEffect(() => {
-    sync.handleRemoteUpdateRef.current = handleRemoteUpdate;
-  }, [handleRemoteUpdate]); // CR-2: add dep array — avoid stale ref on every render
+    onRemoteUpdateRef.current = handleRemoteUpdate;
+  }, [handleRemoteUpdate]);
+
+  // ── Persistent Remote Control ──
+  const onRemotePointA = useCallback(() => scoringAddPoint("A"), [scoringAddPoint]);
+  const onRemotePointB = useCallback(() => scoringAddPoint("B"), [scoringAddPoint]);
+  const onRemoteUndo = useCallback(() => scoringUndoLastPoint(), [scoringUndoLastPoint]);
+
+  const liveSnapshot = useMemo(() => ({
+    teamA: rotation.teamA,
+    teamB: rotation.teamB,
+    labelA: scoring.labelA,
+    labelB: scoring.labelB,
+    setsA: scoring.setsA,
+    setsB: scoring.setsB,
+    isTiebreak: scoring.isTiebreak,
+    matchWinner: scoring.matchWinner,
+  }), [
+    rotation.teamA, rotation.teamB, scoring.labelA, scoring.labelB,
+    scoring.setsA, scoring.setsB, scoring.isTiebreak, scoring.matchWinner,
+  ]);
+
+  const remote = useRemoteControl({
+    onPointA: onRemotePointA,
+    onPointB: onRemotePointB,
+    onUndo: onRemoteUndo,
+    isActive: remoteEnabled && isMatchLive,
+    liveSnapshot,
+  });
+
+  // ── Persistent MediaSession API — "Modo Headphone" ──
+  const addPointRef = useRef(scoringAddPoint);
+  const undoLastPointRef = useRef(scoringUndoLastPoint);
+  const headphonePrimaryRef = useRef(headphonePrimary);
+
+  useEffect(() => {
+    addPointRef.current = scoringAddPoint;
+    undoLastPointRef.current = scoringUndoLastPoint;
+    headphonePrimaryRef.current = headphonePrimary;
+  }, [scoringAddPoint, scoringUndoLastPoint, headphonePrimary]);
+
+  useEffect(() => {
+    if (
+      typeof navigator === "undefined" ||
+      !("mediaSession" in navigator) ||
+      !isMatchLive ||
+      scoring.matchWinner ||
+      !headphoneMode ||
+      !headphonePrimary
+    ) {
+      return;
+    }
+
+    const wavUrl = createSilentWavUrl();
+    const audio = document.createElement("audio");
+    audio.src = wavUrl;
+    audio.loop = true;
+    const tryPlay = () => audio.play().catch(() => {});
+    tryPlay();
+    window.addEventListener("click", tryPlay, { once: true });
+    window.addEventListener("touchend", tryPlay, { once: true });
+
+    if (typeof MediaMetadata !== "undefined") {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: `BeachCam • ${scoring.labelA} × ${scoring.labelB} (${scoring.setsA}–${scoring.setsB})`,
+        artist: headphonePrimary === "A"
+          ? `Sua dupla: ${rotation.teamA.join(" & ")}`
+          : `Sua dupla: ${rotation.teamB.join(" & ")}`,
+      });
+    }
+
+    const primary = () => headphonePrimaryRef.current;
+    const rival = () => (primary() === "A" ? "B" : "A");
+
+    navigator.mediaSession.setActionHandler("play", () => addPointRef.current(primary()));
+    navigator.mediaSession.setActionHandler("pause", () => addPointRef.current(primary()));
+    navigator.mediaSession.setActionHandler("nexttrack", () => addPointRef.current(rival()));
+    navigator.mediaSession.setActionHandler("previoustrack", () => undoLastPointRef.current());
+
+    return () => {
+      audio.pause();
+      audio.remove();
+      if (wavUrl.startsWith("blob:")) URL.revokeObjectURL(wavUrl);
+      window.removeEventListener("click", tryPlay);
+      window.removeEventListener("touchend", tryPlay);
+      ["play", "pause", "nexttrack", "previoustrack"].forEach(a => {
+        try {
+          navigator.mediaSession.setActionHandler(a, null);
+        } catch {
+          // ignore unsupported action
+        }
+      });
+    };
+  }, [
+    isMatchLive, scoring.matchWinner, scoring.labelA, scoring.labelB, scoring.setsA, scoring.setsB,
+    headphoneMode, headphonePrimary, rotation.teamA, rotation.teamB,
+  ]);
 
   const joinLiveMatch = useCallback(() => {
-    if (sync.activeLiveMatch) {
-      applyRemoteState(sync.activeLiveMatch);
-      rotation._setters.setScreen("game");
+    if (syncActiveLiveMatch) {
+      applyRemoteState(syncActiveLiveMatch);
+      rotationSetters.setScreen("game");
     }
-  }, [sync.activeLiveMatch, applyRemoteState, rotation._setters]);
+  }, [syncActiveLiveMatch, applyRemoteState, rotationSetters]);
 
-  // ── Auto-save match when winner is determined ──
-  // A-7: savingRef is set BEFORE setMatchSaved to close the race window where cancelMatch
-  // could arrive between the useState read and the async save starting.
-  useEffect(() => {
-    if (scoring.matchWinner && !scoring.matchSaved && !savingRef.current) {
-      savingRef.current = true;  // Guard FIRST — before any async
-      scoring._setters.setMatchSaved(true);
-      sync.saveMatch(scoring.matchWinner, rotation.teamA, rotation.teamB, scoring.setsA, scoring.setsB)
-        .finally(() => { savingRef.current = false; });
-    }
-  }, [scoring.matchWinner, scoring.matchSaved, scoring.setsA, scoring.setsB, sync.saveMatch, scoring._setters, rotation.teamA, rotation.teamB]);
+  const addPlayerToSession = useCallback(async (name) => {
+    const trimmed = name.trim().toUpperCase();
+    if (!trimmed) return false;
+    includePlayerInSession(trimmed);
+    const existsInDb = syncPlayers.some(p => p.toUpperCase() === trimmed);
+    if (existsInDb) return true;
+    return await addPlayerToList(trimmed);
+  }, [includePlayerInSession, syncPlayers, addPlayerToList]);
 
-  // ── Add player mid-game (bridges sync + rotation) ──
   const addPlayerMidGame = useCallback(async (name) => {
     const trimmed = name.trim().toUpperCase();
-    // CR-1: normalize case when checking for duplicates — sync.players may be mixed case
-    if (!trimmed || sync.players.some(p => p.toUpperCase() === trimmed)) return;
+    if (!trimmed) return false;
 
-    const success = await sync.addPlayerToList(trimmed);
-    if (!success) return;
+    const inActiveSession = [...rotation.teamA, ...rotation.teamB, ...rotation.bench]
+      .some(p => p.toUpperCase() === trimmed);
+    if (inActiveSession) return false;
+
+    const existsInDb = syncPlayers.some(p => p.toUpperCase() === trimmed);
+    if (!existsInDb) {
+      const ok = await addPlayerToList(trimmed);
+      if (!ok) return false;
+    }
+
+    includePlayerInSession(trimmed);
 
     const newBench = [...rotation.bench, trimmed];
-    const newGP = { ...rotation.gamesPlayed, [trimmed]: 0 };
-    const newBS = { ...rotation.benchSince, [trimmed]: 1 };
+    const newGP = { ...rotation.gamesPlayed, [trimmed]: rotation.gamesPlayed[trimmed] ?? 0 };
+    const newBS = { ...rotation.benchSince, [trimmed]: 0 };
 
     flushSync(() => {
-      rotation._setters.setGamesPlayed(newGP);
-      rotation._setters.setBenchSince(newBS);
-      rotation._setters.setBench(newBench);
+      rotationSetters.setGamesPlayed(newGP);
+      rotationSetters.setBenchSince(newBS);
+      rotationSetters.setBench(newBench);
     });
 
     onSyncRef.current?.({
       bench: newBench,
       gamesPlayed: newGP,
-      benchSince: newBS
+      benchSince: newBS,
     });
-  }, [sync.players, sync.addPlayerToList, rotation.bench, rotation.gamesPlayed, rotation.benchSince, rotation._setters, onSyncRef]);
+    return true;
+  }, [
+    syncPlayers, addPlayerToList, includePlayerInSession,
+    rotation.teamA, rotation.teamB, rotation.bench, rotation.gamesPlayed, rotation.benchSince,
+    rotationSetters,
+  ]);
 
-  // ── startGame wrapper (needs to sync directly) ──
   const startGame = useCallback((tA, tB, b) => {
-    const st = rotation.startGame(tA, tB, b);
-    sync.setActiveLiveMatch(st);
-    liveMatchService.sync(st).catch(err => console.error("Failed to sync live match on start", err));
-  }, [rotation.startGame, sync.setActiveLiveMatch]);
+    const st = rotationStartGame(tA, tB, b);
+    syncState(st);
+  }, [rotationStartGame, syncState]);
 
-  // ── doRotation wrapper ──
   const doRotation = useCallback((winner) => {
-    const st = rotation.doRotation(winner);
-    sync.setActiveLiveMatch(st);
-    liveMatchService.sync(st).catch(err => console.error("Failed to sync live match on rotation", err));
-  }, [rotation.doRotation, sync.setActiveLiveMatch]);
+    const st = rotationDoRotation(winner);
+    syncState(st);
+  }, [rotationDoRotation, syncState]);
+
+  const playRevanche = useCallback(() => {
+    const st = rotationPlayRevanche();
+    syncState(st);
+  }, [rotationPlayRevanche, syncState]);
 
   const cancelMatch = useCallback(() => {
-    // Dissolve local match state
-    scoring.resetMatch(true);
-    
+    scoringResetMatch(false);
+
     const onCourt = [...rotation.teamA, ...rotation.teamB];
-    // UX-11: On-court players go to END of queue (they just played, bench waited)
     const newBench = [...rotation.bench, ...onCourt];
 
-    // Revert gamesPlayed for on-court players (undo the increment from startGame)
     const newGP = { ...rotation.gamesPlayed };
     const newBS = { ...rotation.benchSince };
     for (const p of onCourt) {
       if (newGP[p] > 0) newGP[p] -= 1;
-      // Put them behind existing bench waiters
       newBS[p] = 0;
     }
 
     flushSync(() => {
-      rotation._setters.setTeamA([]);
-      rotation._setters.setTeamB([]);
-      rotation._setters.setBench(newBench);
-      rotation._setters.setGamesPlayed(newGP);
-      rotation._setters.setBenchSince(newBS);
-      rotation._setters.setScreen("session");
+      rotationSetters.setTeamA([]);
+      rotationSetters.setTeamB([]);
+      rotationSetters.setBench(newBench);
+      rotationSetters.setGamesPlayed(newGP);
+      rotationSetters.setBenchSince(newBS);
+      rotationSetters.setScreen("session");
     });
-    
-    const overrides = {
-      teamA: [], teamB: [], bench: newBench, screen: "session",
-      gamesPlayed: newGP, benchSince: newBS,
-    };
-    onSyncRef.current?.(overrides);
-  }, [rotation.teamA, rotation.teamB, rotation.bench, rotation.gamesPlayed, rotation.benchSince, scoring, rotation._setters, onSyncRef]);
 
-  // ── Return the same public API as the original hook ──
+    onSyncRef.current?.({
+      teamA: [],
+      teamB: [],
+      bench: newBench,
+      screen: "session",
+      gamesPlayed: newGP,
+      benchSince: newBS,
+      pointIdxA: 0,
+      pointIdxB: 0,
+      isTiebreak: false,
+      tiebreakA: 0,
+      tiebreakB: 0,
+      setsA: 0,
+      setsB: 0,
+      matchWinner: null,
+      matchSetHistory: [],
+      lastClientMatchId: null,
+    });
+  }, [rotation.teamA, rotation.teamB, rotation.bench, rotation.gamesPlayed, rotation.benchSince, scoringResetMatch, rotationSetters]);
+
   return {
-    screen: rotation.screen, setScreen: rotation._setters.setScreen,
-    players: sync.players, addPlayer: sync.addPlayerToList, removePlayer: sync.removePlayer, addPlayerMidGame,
-    teamA: rotation.teamA, setTeamA: rotation._setters.setTeamA,
-    teamB: rotation.teamB, setTeamB: rotation._setters.setTeamB,
-    bench: rotation.bench, setBench: rotation._setters.setBench,
-    pointIdxA: scoring.pointIdxA, pointIdxB: scoring.pointIdxB,
-    setsA: scoring.setsA, setsB: scoring.setsB,
-    addPoint: scoring.addPoint, removePoint: scoring.removePoint, undoLastPoint: scoring.undoLastPoint,
-    bestOf: scoring.bestOf, setBestOf: scoring._setters.setBestOf, setsToWin: scoring.setsToWin,
-    matchWinner: scoring.matchWinner, setMatchWinner: scoring._setters.setMatchWinner,
-    rankingRows: sync.rankingRows, matchHistory: sync.matchHistory, resetRanking: sync.resetRanking,
-    gamesPlayed: rotation.gamesPlayed, benchSince: rotation.benchSince,
-    flash: scoring.flash, gameLog: scoring.gameLog, matchSetHistory: scoring.matchSetHistory,
+    courtId,
+    setCourtId,
+    isMatchLive,
+    wakeLockActive,
+
+    screen: rotation.screen,
+    setScreen: rotationSetters.setScreen,
+    players: syncPlayers,
+    sessionPlayers,
+    excludedFromSession: rotation.excludedFromSession,
+    excludePlayerFromSession: rotation.excludePlayerFromSession,
+    includePlayerInSession,
+    restoreAllSessionPlayers: rotation.restoreAllSessionPlayers,
+    addPlayer: addPlayerToSession,
+    removePlayer: sync.removePlayer,
+    addPlayerMidGame,
+
+    teamA: rotation.teamA,
+    setTeamA: rotationSetters.setTeamA,
+    teamB: rotation.teamB,
+    setTeamB: rotationSetters.setTeamB,
+    bench: rotation.bench,
+    setBench: rotationSetters.setBench,
+    gamesPlayed: rotation.gamesPlayed,
+    benchSince: rotation.benchSince,
+    sortedBench: rotation.sortedBench,
+
+    pointIdxA: scoring.pointIdxA,
+    pointIdxB: scoring.pointIdxB,
+    labelA: scoring.labelA,
+    labelB: scoring.labelB,
+    setsA: scoring.setsA,
+    setsB: scoring.setsB,
+    isTiebreak: scoring.isTiebreak,
+    tiebreakA: scoring.tiebreakA,
+    tiebreakB: scoring.tiebreakB,
+    bestOf: scoring.bestOf,
+    setBestOf: scoring.setBestOf,
+    matchMode: scoring.matchMode,
+    setMatchMode: scoring.setMatchMode,
+    setsToWin: scoring.setsToWin,
+    matchPointTeam: scoring.matchPointTeam,
+    matchWinner: scoring.matchWinner,
+    setMatchWinner: scoringSetters.setMatchWinner,
+    servingTeam: scoring.servingTeam,
+    toggleServe: scoring.toggleServe,
+    autoServe: scoring.autoServe,
+    setAutoServe: scoring.setAutoServe,
+    sideChangeNotice: scoring.sideChangeNotice,
+    addPoint: scoringAddPoint,
+    removePoint: scoring.removePoint,
+    undoLastPoint: scoringUndoLastPoint,
+    revertSet: scoring.revertSet,
+    resetMatch: scoringResetMatch,
+    flash: scoring.flash,
+    triggerFlash: scoring.triggerFlash,
+    gameLog: scoring.gameLog,
+    matchSetHistory: scoring.matchSetHistory,
+
+    remoteEnabled,
+    setRemoteEnabled,
+    sessionCode: remote.sessionCode,
+    remoteConnected: remote.remoteConnected,
+    lastRemoteAction: remote.lastRemoteAction,
+    headphoneMode,
+    setHeadphoneMode,
+    headphonePrimary,
+    setHeadphonePrimary,
+    voiceEnabled,
+    setVoiceEnabled,
+
+    rankingRows: sync.rankingRows,
+    matchHistory: sync.matchHistory,
+    resetRanking: sync.resetRanking,
+    restoreBackup: sync.restoreBackup,
+    pendingMatches: sync.pendingMatches,
+    lastSaveFailed: sync.lastSaveFailed,
+    flushPendingMatches: sync.flushPendingMatches,
     syncStatus: sync.syncStatus,
-    activeLiveMatch: sync.activeLiveMatch, joinLiveMatch,
-    startGame, doRotation, resetMatch: scoring.resetMatch, triggerFlash: scoring.triggerFlash,
+    activeLiveMatch: syncActiveLiveMatch,
+    joinLiveMatch,
+    todayMatches: sync.todayMatches,
+    todayRanking: sync.todayRanking,
+    todayDuoRanking: sync.todayDuoRanking,
+    calculateDuoRanking: sync.calculateDuoRanking,
+
+    startGame,
+    doRotation,
+    playRevanche,
     endSession: rotation.endSession,
     promotePlayersToNext: rotation.promotePlayersToNext,
     removePlayerFromBench: rotation.removePlayerFromBench,
     reorderBench: rotation.reorderBench,
-    revertSet: scoring.revertSet, substitutePlayer: rotation.substitutePlayer,
+    substitutePlayer: rotation.substitutePlayer,
     cancelMatch,
-    calculateDuoRanking: sync.calculateDuoRanking,
-    todayMatches: sync.todayMatches, todayRanking: sync.todayRanking,
-    todayDuoRanking: sync.todayDuoRanking, sortedBench: rotation.sortedBench,
   };
 }

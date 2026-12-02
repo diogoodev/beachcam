@@ -1,6 +1,6 @@
 export const formatTime = () => {
   const now = new Date();
-  return `${String(now.getHours()).padStart(2,"0")}:${String(now.getMinutes()).padStart(2,"0")}:${String(now.getSeconds()).padStart(2,"0")}`;
+  return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
 };
 
 /**
@@ -23,54 +23,57 @@ export function shuffle(arr) {
   return a;
 }
 
-export function pickNextFour(winners, losers, bench, gamesPlayed, benchSince) {
-  const sortedBench = sortBenchPlayers(bench, benchSince, gamesPlayed);
-  const [w1, w2] = winners;
-  const benchSize = bench.length;
-  const winnersCanStay = benchSize < 2 ||
-    ((benchSince[w1] ?? 0) < benchSize && (benchSince[w2] ?? 0) < benchSize);
+/**
+ * Computes next match teams and bench after a match concludes.
+ * Rule: Winners stay on court ("quem ganha fica").
+ * - benchSize >= 2: top 2 waiting players challenge the winners; losers move to end of bench.
+ * - benchSize === 1: bench player enters alongside the loser with fewer gamesPlayed; the other loser benches.
+ * - benchSize === 0: rematch with same teams.
+ */
+export function pickNextFour(winners, losers, bench, gamesPlayed = {}, benchSince = {}) {
+  const cleanWinners = winners.filter(Boolean);
+  const cleanLosers = losers.filter(Boolean);
+  const sortedBench = sortBenchPlayers(bench.filter(Boolean), benchSince, gamesPlayed);
+  const benchSize = sortedBench.length;
 
-  let nextTeamA, nextTeamB, nextBench;
-  if (winnersCanStay && benchSize >= 2) {
-    nextTeamA = winners; nextTeamB = sortedBench.slice(0, 2);
-    nextBench = [...sortedBench.slice(2), ...losers];
-  } else if (winnersCanStay && benchSize === 1) {
-    nextTeamA = winners; nextTeamB = [sortedBench[0], losers[0]];
-    nextBench = [losers[1]];
-  } else if (winnersCanStay && benchSize === 0) {
-    nextTeamA = winners; nextTeamB = losers; nextBench = [];
+  let nextTeamA = [...cleanWinners];
+  let nextTeamB = [];
+  let nextBench = [];
+
+  if (benchSize >= 2) {
+    nextTeamB = sortedBench.slice(0, 2);
+    nextBench = [...sortedBench.slice(2), ...cleanLosers];
+  } else if (benchSize === 1) {
+    // Fair tie-breaker: keep the loser who played fewer games so far
+    const [l1, l2] = cleanLosers;
+    const gp1 = gamesPlayed[l1] ?? 0;
+    const gp2 = gamesPlayed[l2] ?? 0;
+    const stayingLoser = gp2 < gp1 ? l2 : l1;
+    const benchingLoser = stayingLoser === l1 ? l2 : l1;
+    nextTeamB = [sortedBench[0], stayingLoser].filter(Boolean);
+    nextBench = benchingLoser ? [benchingLoser] : [];
   } else {
-    if (benchSize >= 2) {
-      nextTeamA = sortedBench.slice(0, 2); nextTeamB = [...losers];
-      nextBench = [...sortedBench.slice(2), ...winners];
-    } else {
-      // Combine bench + winners as available pool, sorted by wait time
-      const pool = [...sortedBench, ...([...winners].sort((a, b) => (benchSince[b] ?? 0) - (benchSince[a] ?? 0)))];
-      // Build teams from pool + losers without duplicates
-      const allAvailable = [...pool, ...losers];
-      const used = new Set();
-      const pickUnique = () => {
-        for (const p of allAvailable) {
-          if (p && !used.has(p)) { used.add(p); return p; }
-        }
-        return null;
-      };
-      nextTeamA = [pickUnique(), pickUnique()].filter(Boolean);
-      nextTeamB = [pickUnique(), pickUnique()].filter(Boolean);
-      nextBench = allAvailable.filter(p => p && !used.has(p));
-    }
+    nextTeamB = [...cleanLosers];
+    nextBench = [];
   }
-  // Filter out undefined values and deduplicate
-  const playing = new Set([...nextTeamA, ...nextTeamB].filter(Boolean));
-  nextTeamA = nextTeamA.map(p => p).filter(Boolean);
-  nextTeamB = nextTeamB.map(p => p).filter(Boolean);
+
+  // Deduplicate and guarantee nobody is both on court and on bench
+  const playing = new Set([...nextTeamA, ...nextTeamB]);
   nextBench = [...new Set(nextBench.filter(p => p && !playing.has(p)))];
   return { nextTeamA, nextTeamB, nextBench };
 }
 
 export function updateStats(gamesPlayed, benchSince, nextTeamA, nextTeamB, nextBench) {
-  const newGP = { ...gamesPlayed }, newBS = { ...benchSince };
-  for (const p of [...nextTeamA, ...nextTeamB]) { newGP[p] = (newGP[p] ?? 0) + 1; newBS[p] = 0; }
-  for (const p of nextBench) { newBS[p] = (newBS[p] ?? 0) + 1; }
+  const newGP = { ...gamesPlayed };
+  const newBS = { ...benchSince };
+  for (const p of [...nextTeamA, ...nextTeamB]) {
+    if (!p) continue;
+    newGP[p] = (newGP[p] ?? 0) + 1;
+    newBS[p] = 0;
+  }
+  for (const p of nextBench) {
+    if (!p) continue;
+    newBS[p] = (newBS[p] ?? 0) + 1;
+  }
   return { newGP, newBS };
 }

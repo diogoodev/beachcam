@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
+  <meta name="theme-color" content="#000000">
+  <title>BeachCam Remote</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      font-family: -apple-system, 'Outfit', 'Helvetica Neue', sans-serif;
+      background: #000;
+      color: #fff;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #connect-screen { width: 100%; max-width: 300px; text-align: center; }
+    #connect-screen h1 {
+      font-size: 14px; font-weight: 900; letter-spacing: 2px;
+      text-transform: uppercase; margin-bottom: 12px; color: #00F5FF;
+    }
+    #code-input {
+      width: 100%; text-align: center; font-size: 28px; font-weight: 900;
+      letter-spacing: 8px; padding: 12px; background: #111;
+      border: 2px solid #333; border-radius: 12px; color: #fff;
+      outline: none; margin-bottom: 10px;
+    }
+    #code-input:focus { border-color: #00F5FF; box-shadow: 0 0 15px rgba(0,245,255,0.3); }
+    #connect-btn {
+      width: 100%; padding: 14px; font-size: 13px; font-weight: 900;
+      text-transform: uppercase; letter-spacing: 2px; border: none;
+      border-radius: 12px; background: #00F5FF; color: #000;
+      cursor: pointer; transition: transform 0.1s;
+    }
+    #connect-btn:active { transform: scale(0.95); }
+    #connect-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    #error-msg {
+      margin-top: 8px; font-size: 11px; color: #ff6b4a; font-weight: 700; min-height: 16px;
+    }
+
+    #control-screen {
+      display: none; width: 100%; max-width: 360px; flex: 1;
+      flex-direction: column; gap: 8px;
+    }
+    .top-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 6px; padding: 4px 2px;
+    }
+    #status-bar {
+      font-size: 10px; text-transform: uppercase; letter-spacing: 1.5px;
+      font-weight: 800; color: #888;
+    }
+    #status-bar.connected { color: #C6FF00; }
+    #status-bar.error { color: #ff6b4a; }
+    #disconnect-btn {
+      background: #1a1a1a; border: 1px solid #333; color: #aaa;
+      font-size: 10px; font-weight: 800; text-transform: uppercase;
+      padding: 5px 10px; border-radius: 8px; cursor: pointer;
+    }
+    #disconnect-btn:active { transform: scale(0.94); }
+
+    #live-banner {
+      background: #111; border: 1px solid #222; border-radius: 12px;
+      padding: 8px 10px; text-align: center;
+    }
+    #live-sets {
+      font-size: 11px; color: #888; font-weight: 800;
+      text-transform: uppercase; letter-spacing: 1.5px;
+    }
+    #live-points {
+      font-size: 26px; font-weight: 900; letter-spacing: 2px; margin-top: 2px;
+    }
+    .pt-a { color: #00F5FF; }
+    .pt-b { color: #C6FF00; }
+
+    .ctrl-btn {
+      flex: 1; width: 100%; border: none; border-radius: 16px;
+      font-weight: 900; cursor: pointer; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 2px;
+      transition: transform 0.1s, filter 0.1s; min-height: 68px; padding: 10px;
+    }
+    .ctrl-btn:active { transform: scale(0.94); filter: brightness(1.25); }
+    .btn-title { font-size: 22px; line-height: 1.1; }
+    .btn-names { font-size: 11px; font-weight: 800; opacity: 0.85; text-transform: uppercase; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #btn-a { background: #00F5FF; color: #000; box-shadow: 0 4px 20px rgba(0,245,255,0.3); }
+    #btn-b { background: #C6FF00; color: #000; box-shadow: 0 4px 20px rgba(198,255,0,0.3); }
+    #btn-undo {
+      background: #1a1a1a; color: #ff6b4a; border: 1px solid #333;
+      font-size: 13px; flex: 0.4; min-height: 44px; flex-direction: row;
+    }
+
+    .flash { animation: flash-anim 0.25s ease-out; }
+    @keyframes flash-anim { 0% { filter: brightness(1.8); } 100% { filter: brightness(1); } }
+  </style>
+</head>
+<body>
+
+  <div id="connect-screen">
+    <h1>🎾 BeachCam</h1>
+    <input id="code-input" type="tel" maxlength="4" placeholder="CODE" inputmode="numeric" autocomplete="off" aria-label="Código da sessão de 4 dígitos">
+    <button id="connect-btn" type="button">Conectar</button>
+    <div id="error-msg" role="alert"></div>
+  </div>
+
+  <div id="control-screen">
+    <div class="top-row">
+      <div id="status-bar">Conectando...</div>
+      <button id="disconnect-btn" type="button">Sair</button>
+    </div>
+
+    <div id="live-banner">
+      <div id="live-sets">Sets: 0 × 0</div>
+      <div id="live-points">
+        <span class="pt-a" id="score-a">0</span>
+        <span style="color:#444; font-size:16px; margin:0 6px;">×</span>
+        <span class="pt-b" id="score-b">0</span>
+      </div>
+    </div>
+
+    <button class="ctrl-btn" id="btn-a" type="button">
+      <span class="btn-title">+ DUPLA A</span>
+      <span class="btn-names" id="names-a">Azul</span>
+    </button>
+    <button class="ctrl-btn" id="btn-b" type="button">
+      <span class="btn-title">+ DUPLA B</span>
+      <span class="btn-names" id="names-b">Verde</span>
+    </button>
+    <button class="ctrl-btn" id="btn-undo" type="button">↩ DESFAZER</button>
+  </div>
+
+  <script type="module" src="/src/remote.js"></script>
+</body>
+</html>

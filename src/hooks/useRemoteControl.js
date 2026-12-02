@@ -1,108 +1,107 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { supabase } from '../services/supabase';
+import { useState, useEffect, useCallback, useRef } from "react";
+import { supabase, isSupabaseConfigured } from "../services/supabase";
+
+function generateFourDigitCode() {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
 
 /**
  * useRemoteControl — Manages a Supabase Broadcast channel for remote scoring.
- * 
- * Generates a 4-digit session code. Any device (smartwatch, phone, etc.)
- * can join the channel with this code and send commands:
- *   ADD_POINT_A, ADD_POINT_B, UNDO
+ *
+ * Stays alive across matches and tab switches once enabled, broadcasts live score
+ * & team names back to remote.html, and handles disconnect notifications.
  */
-export function useRemoteControl({ onPointA, onPointB, onUndo, isActive = false }) {
-  const [sessionCode, setSessionCode] = useState(null);
+export function useRemoteControl({ onPointA, onPointB, onUndo, isActive = false, liveSnapshot = null }) {
+  const [code, setCode] = useState(generateFourDigitCode);
   const [remoteConnected, setRemoteConnected] = useState(false);
   const [lastRemoteAction, setLastRemoteAction] = useState(null);
   const channelRef = useRef(null);
 
-  // Use refs for callbacks to avoid stale closures in the channel listener
   const onPointARef = useRef(onPointA);
   const onPointBRef = useRef(onPointB);
   const onUndoRef = useRef(onUndo);
-  onPointARef.current = onPointA;
-  onPointBRef.current = onPointB;
-  onUndoRef.current = onUndo;
+  const liveSnapshotRef = useRef(liveSnapshot);
 
-  // Start listening on the channel
-  const startSession = useCallback(() => {
-    // Generate a random 4-digit code
-    const code = String(Math.floor(1000 + Math.random() * 9000));
-    setSessionCode(code);
-    
-    // Clean up any existing channel
-    if (channelRef.current) {
-      supabase.removeChannel(channelRef.current);
-    }
+  useEffect(() => {
+    onPointARef.current = onPointA;
+    onPointBRef.current = onPointB;
+    onUndoRef.current = onUndo;
+    liveSnapshotRef.current = liveSnapshot;
+  }, [onPointA, onPointB, onUndo, liveSnapshot]);
 
-    const channel = supabase.channel(`remote-control:${code}`, {
-      config: { broadcast: { self: false } }
+  const activeSessionCode = isActive && isSupabaseConfigured ? code : null;
+
+  // Synchronize external Supabase Broadcast channel strictly inside useEffect
+  useEffect(() => {
+    if (!activeSessionCode || !supabase) return;
+
+    const channel = supabase.channel(`remote-control:${activeSessionCode}`, {
+      config: { broadcast: { self: false } },
     });
 
     channel
-      .on('broadcast', { event: 'command' }, (payload) => {
-        const { action, device } = payload.payload;
-        
+      .on("broadcast", { event: "command" }, (payload) => {
+        const { action, device } = payload?.payload || {};
         setLastRemoteAction({ action, device, time: Date.now() });
         setRemoteConnected(true);
 
-        // Use refs to always call the latest callback
         switch (action) {
-          case 'ADD_POINT_A':
+          case "ADD_POINT_A":
             onPointARef.current?.();
             break;
-          case 'ADD_POINT_B':
+          case "ADD_POINT_B":
             onPointBRef.current?.();
             break;
-          case 'UNDO':
+          case "UNDO":
             onUndoRef.current?.();
+            break;
+          default:
             break;
         }
       })
-      .on('broadcast', { event: 'ping' }, () => {
+      .on("broadcast", { event: "ping" }, () => {
         setRemoteConnected(true);
         channel.send({
-          type: 'broadcast',
-          event: 'pong',
-          payload: { status: 'connected' }
+          type: "broadcast",
+          event: "pong",
+          payload: { status: "connected", state: liveSnapshotRef.current },
         });
+      })
+      .on("broadcast", { event: "disconnect" }, () => {
+        setRemoteConnected(false);
       })
       .subscribe();
 
     channelRef.current = channel;
-    return code;
-  }, []); // No dependencies needed — uses refs for callbacks
 
-  // Stop and cleanup
-  const stopSession = useCallback(() => {
-    if (channelRef.current) {
-      supabase.removeChannel(channelRef.current);
-      channelRef.current = null;
-    }
-    setSessionCode(null);
-    setRemoteConnected(false);
-    setLastRemoteAction(null);
+    return () => {
+      supabase.removeChannel(channel);
+      if (channelRef.current === channel) {
+        channelRef.current = null;
+      }
+      setRemoteConnected(false);
+      setLastRemoteAction(null);
+    };
+  }, [activeSessionCode]);
+
+  // Push live score & teams to connected remotes whenever the snapshot changes
+  useEffect(() => {
+    if (!channelRef.current || !remoteConnected || !liveSnapshot) return;
+    channelRef.current.send({
+      type: "broadcast",
+      event: "state",
+      payload: liveSnapshot,
+    });
+  }, [remoteConnected, liveSnapshot]);
+
+  const regenerateCode = useCallback(() => {
+    setCode(generateFourDigitCode());
   }, []);
 
-  // Auto-start/stop based on isActive
-  useEffect(() => {
-    if (isActive && !channelRef.current) {
-      startSession();
-    } else if (!isActive && channelRef.current) {
-      stopSession();
-    }
-    
-    // Cleanup only if stopSession hasn't already removed the channel
-    return () => {
-      if (channelRef.current) {
-        stopSession();
-      }
-    };
-  }, [isActive, startSession, stopSession]);
-
   return {
-    sessionCode,
-    remoteConnected,
-    lastRemoteAction,
-    startSession,
-    stopSession,
+    sessionCode: activeSessionCode,
+    remoteConnected: Boolean(activeSessionCode && remoteConnected),
+    lastRemoteAction: activeSessionCode ? lastRemoteAction : null,
+    regenerateCode,
   };
 }
